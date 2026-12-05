@@ -7,21 +7,59 @@ from fastapi import FastAPI
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
-from src.api.routes import tasks, logs, settings, prompts, results, login_state, websocket, accounts
-from src.api.dependencies import set_process_service, set_scheduler_service
+from src.api.routes import (
+    dashboard,
+    tasks,
+    logs,
+    settings,
+    prompts,
+    results,
+    login_state,
+    websocket,
+    accounts,
+)
+from src.api.dependencies import (
+    set_process_service,
+    set_scheduler_service,
+    set_task_generation_service,
+)
 from src.services.task_service import TaskService
 from src.services.process_service import ProcessService
 from src.services.scheduler_service import SchedulerService
-from src.infrastructure.persistence.json_task_repository import JsonTaskRepository
+from src.services.task_log_cleanup_service import cleanup_task_logs
+from src.services.task_generation_service import TaskGenerationService
+from src.infrastructure.persistence.sqlite_bootstrap import bootstrap_sqlite_storage
+from src.infrastructure.persistence.sqlite_task_repository import SqliteTaskRepository
+from src.infrastructure.config.settings import settings as app_settings
 
 
 # 全局服务实例
 process_service = ProcessService()
 scheduler_service = SchedulerService(process_service)
+task_generation_service = TaskGenerationService()
+
+
+async def _sync_task_runtime_status(task_id: int, is_running: bool) -> None:
+    task_service = TaskService(SqliteTaskRepository())
+    task = await task_service.get_task(task_id)
+    if not task or task.is_running == is_running:
+        return
+    await task_service.update_task_status(task_id, is_running)
+    await websocket.broadcast_message(
+        "task_status_changed",
+        {"id": task_id, "is_running": is_running},
+    )
+
+
+process_service.set_lifecycle_hooks(
+    on_started=lambda task_id: _sync_task_runtime_status(task_id, True),
+    on_stopped=lambda task_id: _sync_task_runtime_status(task_id, False),
+)
 
 # 设置全局 ProcessService 实例供依赖注入使用
 set_process_service(process_service)
 set_scheduler_service(scheduler_service)
+set_task_generation_service(task_generation_service)
 
 
 @asynccontextmanager
@@ -29,9 +67,11 @@ async def lifespan(app: FastAPI):
     """应用生命周期管理"""
     # 启动时
     print("正在启动应用...")
+    bootstrap_sqlite_storage()
+    cleanup_task_logs(keep_days=app_settings.task_log_retention_days)
 
     # 重置所有任务状态为停止
-    task_repo = JsonTaskRepository()
+    task_repo = SqliteTaskRepository()
     task_service = TaskService(task_repo)
     tasks_list = await task_service.get_all_tasks()
 
@@ -64,6 +104,7 @@ app = FastAPI(
 
 # 注册路由
 app.include_router(tasks.router)
+app.include_router(dashboard.router)
 app.include_router(logs.router)
 app.include_router(settings.router)
 app.include_router(prompts.router)
@@ -94,7 +135,6 @@ async def health_check():
 from fastapi import Request, HTTPException
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
-from src.infrastructure.config.settings import settings
 
 class LoginRequest(BaseModel):
     username: str
@@ -104,7 +144,7 @@ class LoginRequest(BaseModel):
 @app.post("/auth/status")
 async def auth_status(payload: LoginRequest):
     """检查认证状态"""
-    if payload.username == settings.web_username and payload.password == settings.web_password:
+    if payload.username == app_settings.web_username and payload.password == app_settings.web_password:
         return {"authenticated": True, "username": payload.username}
     raise HTTPException(status_code=401, detail="认证失败")
 
@@ -149,5 +189,5 @@ if __name__ == "__main__":
     import uvicorn
     from src.infrastructure.config.settings import settings
 
-    print(f"启动新架构应用，端口: {settings.server_port}")
-    uvicorn.run(app, host="0.0.0.0", port=settings.server_port)
+    print(f"启动新架构应用，端口: {app_settings.server_port}")
+    uvicorn.run(app, host="0.0.0.0", port=app_settings.server_port)

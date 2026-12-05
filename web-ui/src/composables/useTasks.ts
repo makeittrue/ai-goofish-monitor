@@ -1,5 +1,10 @@
 import { ref, onMounted } from 'vue'
-import type { Task, TaskGenerateRequest, TaskUpdate } from '@/types/task.d.ts'
+import type {
+  Task,
+  TaskCreateResponse,
+  TaskGenerateRequest,
+  TaskUpdate,
+} from '@/types/task.d.ts'
 import * as taskApi from '@/api/tasks'
 import { useWebSocket } from '@/composables/useWebSocket'
 
@@ -10,8 +15,10 @@ export function useTasks() {
   const stoppingTaskIds = ref<Set<number>>(new Set())
   const { on } = useWebSocket()
 
-  async function fetchTasks() {
-    isLoading.value = true
+  async function fetchTasks(options?: { silent?: boolean }) {
+    if (!options?.silent) {
+      isLoading.value = true
+    }
     error.value = null
     try {
       tasks.value = await taskApi.getAllTasks()
@@ -21,13 +28,15 @@ export function useTasks() {
       }
       console.error(e)
     } finally {
-      isLoading.value = false
+      if (!options?.silent) {
+        isLoading.value = false
+      }
     }
   }
 
   // Real-time updates
   on('tasks_updated', () => {
-    fetchTasks()
+    fetchTasks({ silent: true })
   })
 
   on('task_status_changed', (data: { id: number; is_running: boolean }) => {
@@ -35,22 +44,19 @@ export function useTasks() {
     if (task) {
       task.is_running = data.is_running
     }
+    fetchTasks({ silent: true })
   })
 
-  async function createTask(data: TaskGenerateRequest) {
-    // We can add a specific loading state for creation if needed
+  async function createTask(data: TaskGenerateRequest): Promise<TaskCreateResponse> {
     isLoading.value = true
     error.value = null
     try {
-      await taskApi.createTaskWithAI(data)
-      // Refresh the list to show the new task
-      await fetchTasks()
+      return await taskApi.createTaskWithAI(data)
     } catch (e) {
       if (e instanceof Error) {
         error.value = e
       }
       console.error(e)
-      // Re-throw the error so the UI layer can handle it (e.g., keep the modal open)
       throw e
     } finally {
       isLoading.value = false

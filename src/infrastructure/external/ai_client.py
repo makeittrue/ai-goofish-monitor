@@ -2,6 +2,7 @@
 AI 客户端封装
 提供统一的 AI 调用接口
 """
+import ipaddress
 import os
 import json
 import base64
@@ -9,8 +10,76 @@ from typing import Dict, List, Optional
 from datetime import datetime
 from dotenv import load_dotenv
 from openai import AsyncOpenAI
+from src.ai_message_builder import (
+    build_analysis_text_prompt,
+    build_user_message_content,
+)
 from src.infrastructure.config.settings import AISettings
 from src.infrastructure.config.env_manager import env_manager
+from src.services.ai_request_compat import (
+    CHAT_COMPLETIONS_API_MODE,
+    RESPONSES_API_MODE,
+    build_ai_request_params,
+    create_ai_response_async,
+    is_chat_completions_api_unsupported_error,
+    is_json_output_unsupported_error,
+    is_responses_api_unsupported_error,
+    is_temperature_unsupported_error,
+    remove_temperature_param,
+)
+from src.services.ai_response_parser import (
+    EmptyAIResponseError,
+    extract_ai_response_content,
+    parse_ai_response_json,
+)
+
+
+def _normalize_no_proxy_host(part: str) -> str:
+    """Return an httpx-safe NO_PROXY host, or the original entry if unchanged."""
+    candidate = part.strip()
+    if candidate.startswith("[") and "]" in candidate:
+        inner, _, suffix = candidate[1:].partition("]")
+        unwrapped = f"{inner}{suffix}"
+        host = unwrapped.split("/", 1)[0]
+        try:
+            ipaddress.IPv6Address(host)
+        except ValueError:
+            return part
+        candidate = unwrapped
+
+    if "/" not in candidate:
+        return candidate
+
+    host, _, _prefix = candidate.partition("/")
+    try:
+        ipaddress.IPv6Address(host)
+    except ValueError:
+        return candidate
+    return host
+
+
+def _sanitize_no_proxy_env() -> None:
+    """Normalize IPv6 entries in NO_PROXY / no_proxy for httpx <= 0.28.1.
+
+    Two forms are rejected while building proxy mounts:
+
+    - ``::1/128`` is wrapped as ``[::1/128]``, and the prefix is parsed as a port.
+    - ``[::1]`` is not recognized as IPv6, so it becomes ``all://*[::1]`` and
+      fails with ``Invalid port: ':1]'``.
+
+    httpx only does exact-host comparison, so stripping the prefix length and
+    unwrapping bracketed IPv6 literals is safe. IPv4 CIDR entries are kept.
+
+    See https://github.com/encode/httpx/pull/3741
+    """
+    for key in ("NO_PROXY", "no_proxy"):
+        value = os.environ.get(key)
+        if not value:
+            continue
+        parts = [h.strip() for h in value.split(",")]
+        cleaned = [_normalize_no_proxy_host(part) for part in parts]
+        if cleaned != parts:
+            os.environ[key] = ",".join(cleaned)
 
 
 class AIClient:
@@ -41,6 +110,8 @@ class AIClient:
                 os.environ['HTTP_PROXY'] = self.settings.proxy_url
                 os.environ['HTTPS_PROXY'] = self.settings.proxy_url
 
+            _sanitize_no_proxy_env()
+
             return AsyncOpenAI(
                 api_key=self.settings.api_key,
                 base_url=self.settings.base_url
@@ -52,6 +123,18 @@ class AIClient:
     def is_available(self) -> bool:
         """检查 AI 客户端是否可用"""
         return self.client is not None
+
+    async def close(self) -> None:
+        """关闭底层异步客户端，避免事件循环结束后再触发清理。"""
+        client = self.client
+        self.client = None
+        if client is None:
+            return
+
+        close = getattr(client, "close", None)
+        if close is None:
+            return
+        await close()
 
     @staticmethod
     def encode_image(image_path: str) -> Optional[str]:
@@ -97,78 +180,101 @@ class AIClient:
     def _build_messages(self, product_data: Dict, image_paths: List[str], prompt_text: str) -> List[Dict]:
         """构建 AI 消息"""
         product_json = json.dumps(product_data, ensure_ascii=False, indent=2)
-        text_prompt = f"""请基于你的专业知识和我的要求，分析以下完整的商品JSON数据：
-
-```json
-{product_json}
-```
-
-{prompt_text}
-"""
-        user_content = []
-
-        # 先添加图片
+        image_data_urls: List[str] = []
         for path in image_paths:
             base64_img = self.encode_image(path)
             if base64_img:
-                user_content.append({
-                    "type": "image_url",
-                    "image_url": {"url": f"data:image/jpeg;base64,{base64_img}"}
-                })
+                image_data_urls.append(f"data:image/jpeg;base64,{base64_img}")
 
-        # 再添加文本
-        user_content.append({"type": "text", "text": text_prompt})
-
+        text_prompt = build_analysis_text_prompt(
+            product_json,
+            prompt_text,
+            include_images=bool(image_data_urls),
+        )
+        user_content = build_user_message_content(text_prompt, image_data_urls)
         return [{"role": "user", "content": user_content}]
 
-    async def _call_ai(self, messages: List[Dict]) -> str:
+    async def _call_ai(
+        self,
+        messages: List[Dict],
+        *,
+        temperature: float = 0.1,
+        max_output_tokens: int = 4000,
+        enable_json_output: Optional[bool] = None,
+    ) -> str:
         """调用 AI API"""
-        request_params = {
-            "model": self.settings.model_name,
-            "messages": messages,
-            "temperature": 0.1,
-            "max_tokens": 4000
-        }
+        api_mode = CHAT_COMPLETIONS_API_MODE
+        use_response_format = (
+            self.settings.enable_response_format
+            if enable_json_output is None
+            else enable_json_output
+        )
+        use_temperature = True
+        max_attempts = 4
 
-        # 根据配置添加可选参数
-        if self.settings.enable_response_format:
-            request_params["response_format"] = {"type": "json_object"}
+        for attempt in range(max_attempts):
+            request_params = build_ai_request_params(
+                api_mode,
+                model=self.settings.model_name,
+                messages=messages,
+                temperature=temperature,
+                max_output_tokens=max_output_tokens,
+                enable_json_output=use_response_format,
+            )
+            if not use_temperature:
+                request_params = remove_temperature_param(request_params)
 
-        if self.settings.enable_thinking:
-            request_params["extra_body"] = {"enable_thinking": False}
+            if self.settings.enable_thinking:
+                request_params["extra_body"] = {"enable_thinking": False}
 
-        response = await self.client.chat.completions.create(**request_params)
+            try:
+                response = await create_ai_response_async(
+                    self.client,
+                    api_mode,
+                    request_params,
+                )
+                return extract_ai_response_content(response)
+            except EmptyAIResponseError as exc:
+                if attempt < max_attempts - 1:
+                    print(
+                        f"AI响应为空，正在自动重试 ({attempt + 2}/{max_attempts})"
+                    )
+                    continue
+                raise exc
+            except Exception as exc:
+                changed = False
+                if (
+                    api_mode == CHAT_COMPLETIONS_API_MODE
+                    and is_chat_completions_api_unsupported_error(exc)
+                ):
+                    api_mode = RESPONSES_API_MODE
+                    changed = True
+                    print("当前服务未实现 Chat Completions API，正在自动回退到 Responses API")
+                elif (
+                    api_mode == RESPONSES_API_MODE
+                    and is_responses_api_unsupported_error(exc)
+                ):
+                    api_mode = CHAT_COMPLETIONS_API_MODE
+                    changed = True
+                    print("当前服务未实现 Responses API，正在自动回退到 Chat Completions API")
+                if use_response_format and is_json_output_unsupported_error(exc):
+                    use_response_format = False
+                    changed = True
+                    print("当前模型不支持结构化 JSON 输出，正在自动重试并移除该参数")
+                if use_temperature and is_temperature_unsupported_error(exc):
+                    use_temperature = False
+                    changed = True
+                    print("当前模型不支持 temperature 参数，正在自动重试并移除该参数")
+                if changed and attempt < max_attempts - 1:
+                    continue
+                raise
 
-        # 兼容不同 API 响应格式
-        if hasattr(response, 'choices'):
-            return response.choices[0].message.content
-        return response
+        raise RuntimeError("AI 调用在兼容性重试后仍未返回结果")
 
     def _parse_response(self, response_text: str) -> Optional[Dict]:
         """解析 AI 响应"""
         try:
-            # 直接解析 JSON
-            return json.loads(response_text)
+            return parse_ai_response_json(response_text)
         except json.JSONDecodeError:
-            # 清理 Markdown 代码块标记
-            cleaned = response_text.strip()
-            if cleaned.startswith('```json'):
-                cleaned = cleaned[7:]
-            if cleaned.startswith('```'):
-                cleaned = cleaned[3:]
-            if cleaned.endswith('```'):
-                cleaned = cleaned[:-3]
-            cleaned = cleaned.strip()
-
-            # 提取 JSON 对象
-            start = cleaned.find('{')
-            end = cleaned.rfind('}')
-            if start != -1 and end != -1 and end > start:
-                json_str = cleaned[start:end + 1]
-                try:
-                    return json.loads(json_str)
-                except json.JSONDecodeError:
-                    pass
-
             print(f"无法解析 AI 响应: {response_text[:100]}")
             return None

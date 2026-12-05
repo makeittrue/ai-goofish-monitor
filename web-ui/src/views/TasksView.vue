@@ -1,8 +1,11 @@
 <script setup lang="ts">
 import { computed, ref, onMounted, watch } from 'vue'
 import { useRoute } from 'vue-router'
+import { useI18n } from 'vue-i18n'
 import { useTasks } from '@/composables/useTasks'
-import type { Task, TaskGenerateRequest, TaskUpdate } from '@/types/task.d.ts'
+import type { Task, TaskUpdate } from '@/types/task.d.ts'
+import { parseTaskFormDefaults } from '@/lib/taskFormQuery'
+import TaskCreateDialog from '@/components/tasks/TaskCreateDialog.vue'
 import TasksTable from '@/components/tasks/TasksTable.vue'
 import TaskForm from '@/components/tasks/TaskForm.vue'
 import { listAccounts, type AccountItem } from '@/api/accounts'
@@ -16,26 +19,26 @@ import {
   DialogFooter,
   DialogHeader,
   DialogTitle,
-  DialogTrigger,
 } from '@/components/ui/dialog'
+const { t } = useI18n()
 
 const {
   tasks,
   isLoading,
   error,
+  fetchTasks,
   removeTask,
-  createTask,
   updateTask,
   startTask,
   stopTask,
   stoppingTaskIds,
 } = useTasks()
+const route = useRoute()
 
 // State for dialogs
-const isCreateDialogOpen = ref(false)
 const isEditDialogOpen = ref(false)
 const isCriteriaDialogOpen = ref(false)
-const isSubmitting = ref(false)
+const isEditSubmitting = ref(false)
 const selectedTask = ref<Task | null>(null)
 const criteriaTask = ref<Task | null>(null)
 const criteriaDescription = ref('')
@@ -43,13 +46,12 @@ const isCriteriaSubmitting = ref(false)
 const isDeleteDialogOpen = ref(false)
 const taskToDeleteId = ref<number | null>(null)
 const accountOptions = ref<AccountItem[]>([])
-const defaultAccountPath = ref<string>('')
-const route = useRoute()
 
 const taskToDelete = computed(() => {
   if (taskToDeleteId.value === null) return null
   return tasks.value.find((task) => task.id === taskToDeleteId.value) || null
 })
+const editDefaults = computed(() => parseTaskFormDefaults(route.query))
 
 function handleDeleteTask(taskId: number) {
   taskToDeleteId.value = taskId
@@ -58,16 +60,16 @@ function handleDeleteTask(taskId: number) {
 
 async function handleConfirmDeleteTask() {
   if (!taskToDelete.value) {
-    toast({ title: '未找到要删除的任务', variant: 'destructive' })
+    toast({ title: t('tasks.toasts.notFound'), variant: 'destructive' })
     isDeleteDialogOpen.value = false
     return
   }
   try {
     await removeTask(taskToDelete.value.id)
-    toast({ title: '任务已删除' })
+    toast({ title: t('tasks.toasts.deleted') })
   } catch (e) {
     toast({
-      title: '删除任务失败',
+      title: t('tasks.toasts.deleteFailed'),
       description: (e as Error).message,
       variant: 'destructive',
     })
@@ -82,40 +84,35 @@ function handleEditTask(task: Task) {
   isEditDialogOpen.value = true
 }
 
-async function handleCreateTask(data: TaskGenerateRequest) {
-  isSubmitting.value = true
-  try {
-    await createTask(data)
-    isCreateDialogOpen.value = false
-  }
-  catch (e) {
-    toast({
-      title: '创建任务失败',
-      description: (e as Error).message,
-      variant: 'destructive',
-    })
-  }
-  finally {
-    isSubmitting.value = false
-  }
-}
+watch(
+  () => [route.query.edit, tasks.value],
+  () => {
+    const editTaskId = typeof route.query.edit === 'string' ? Number(route.query.edit) : NaN
+    if (!Number.isFinite(editTaskId)) return
+    const match = tasks.value.find((task) => task.id === editTaskId)
+    if (!match) return
+    selectedTask.value = match
+    isEditDialogOpen.value = true
+  },
+  { immediate: true }
+)
 
 async function handleUpdateTask(data: TaskUpdate) {
   if (!selectedTask.value) return
-  isSubmitting.value = true
+  isEditSubmitting.value = true
   try {
     await updateTask(selectedTask.value.id, data)
     isEditDialogOpen.value = false
   }
   catch (e) {
     toast({
-      title: '更新任务失败',
+      title: t('tasks.toasts.updateFailed'),
       description: (e as Error).message,
       variant: 'destructive',
     })
   }
   finally {
-    isSubmitting.value = false
+    isEditSubmitting.value = false
   }
 }
 
@@ -129,8 +126,8 @@ async function handleRefreshCriteria() {
   if (!criteriaTask.value) return
   if (!criteriaDescription.value.trim()) {
     toast({
-      title: '详细需求不能为空',
-      description: '请填写新的详细需求。',
+      title: t('tasks.toasts.descriptionRequired'),
+      description: t('tasks.criteria.descriptionRequired'),
       variant: 'destructive',
     })
     return
@@ -142,7 +139,7 @@ async function handleRefreshCriteria() {
     isCriteriaDialogOpen.value = false
   } catch (e) {
     toast({
-      title: '重新生成失败',
+      title: t('tasks.toasts.regenerateFailed'),
       description: (e as Error).message,
       variant: 'destructive',
     })
@@ -156,7 +153,7 @@ async function handleStartTask(taskId: number) {
     await startTask(taskId)
   } catch (e) {
     toast({
-      title: '启动任务失败',
+      title: t('tasks.toasts.startFailed'),
       description: (e as Error).message,
       variant: 'destructive',
     })
@@ -168,7 +165,7 @@ async function handleStopTask(taskId: number) {
     await stopTask(taskId)
   } catch (e) {
     toast({
-      title: '停止任务失败',
+      title: t('tasks.toasts.stopFailed'),
       description: (e as Error).message,
       variant: 'destructive',
     })
@@ -183,7 +180,7 @@ async function handleToggleEnabled(task: Task, enabled: boolean) {
   } catch (e) {
     task.enabled = previous
     toast({
-      title: '更新状态失败',
+      title: t('tasks.toasts.toggleFailed'),
       description: (e as Error).message,
       variant: 'destructive',
     })
@@ -195,7 +192,7 @@ async function fetchAccountOptions() {
     accountOptions.value = await listAccounts()
   } catch (e) {
     toast({
-      title: '加载账号列表失败',
+      title: t('tasks.toasts.loadAccountsFailed'),
       description: (e as Error).message,
       variant: 'destructive',
     })
@@ -203,79 +200,34 @@ async function fetchAccountOptions() {
 }
 
 onMounted(fetchAccountOptions)
-
-function resolveAccountPath(accountName: string) {
-  const match = accountOptions.value.find((account) => account.name === accountName)
-  return match ? match.path : ''
-}
-
-watch(
-  () => [route.query.account, route.query.create, accountOptions.value],
-  () => {
-    const accountName = typeof route.query.account === 'string' ? route.query.account : ''
-    if (accountName) {
-      defaultAccountPath.value = resolveAccountPath(accountName)
-    } else {
-      defaultAccountPath.value = ''
-    }
-    if (route.query.create === '1') {
-      isCreateDialogOpen.value = true
-    }
-  },
-  { immediate: true }
-)
 </script>
 
 <template>
   <div>
     <div class="flex justify-between items-center mb-6">
       <h1 class="text-2xl font-bold text-gray-800">
-        任务管理
+        {{ t('tasks.title') }}
       </h1>
-
-      <!-- Create Task Dialog -->
-      <Dialog v-model:open="isCreateDialogOpen">
-        <DialogTrigger as-child>
-          <Button>+ 创建新任务</Button>
-        </DialogTrigger>
-        <DialogContent class="sm:max-w-[640px] max-h-[85vh] overflow-y-auto">
-          <DialogHeader>
-            <DialogTitle>创建新监控任务 (AI驱动)</DialogTitle>
-            <DialogDescription>
-              请填写任务详情。AI将根据你的“详细需求”自动生成分析标准。
-            </DialogDescription>
-          </DialogHeader>
-          <TaskForm
-            mode="create"
-            :account-options="accountOptions"
-            :default-account="defaultAccountPath"
-            @submit="(data) => handleCreateTask(data as TaskGenerateRequest)"
-          />
-          <DialogFooter>
-            <Button type="submit" form="task-form" :disabled="isSubmitting">
-              {{ isSubmitting ? '创建中...' : '创建任务' }}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+      <TaskCreateDialog :account-options="accountOptions" @created="fetchTasks" />
     </div>
 
     <!-- Edit Task Dialog -->
     <Dialog v-model:open="isEditDialogOpen">
       <DialogContent class="sm:max-w-[640px] max-h-[85vh] overflow-y-auto">
         <DialogHeader>
-          <DialogTitle>编辑任务: {{ selectedTask?.task_name }}</DialogTitle>
+          <DialogTitle>{{ t('tasks.editDialog.title', { task: selectedTask?.task_name || "" }) }}</DialogTitle>
         </DialogHeader>
         <TaskForm
           v-if="selectedTask"
           mode="edit"
           :initial-data="selectedTask"
           :account-options="accountOptions"
+          :default-values="editDefaults"
           @submit="(data) => handleUpdateTask(data as TaskUpdate)"
         />
         <DialogFooter>
-          <Button type="submit" form="task-form" :disabled="isSubmitting">
-            {{ isSubmitting ? '保存中...' : '保存更改' }}
+          <Button type="submit" form="task-form" :disabled="isEditSubmitting">
+            {{ isEditSubmitting ? t('common.saving') : t('tasks.editDialog.save') }}
           </Button>
         </DialogFooter>
       </DialogContent>
@@ -285,32 +237,32 @@ watch(
     <Dialog v-model:open="isCriteriaDialogOpen">
       <DialogContent class="sm:max-w-[600px]">
         <DialogHeader>
-          <DialogTitle>重新生成 AI 标准</DialogTitle>
+          <DialogTitle>{{ t('tasks.criteria.title') }}</DialogTitle>
           <DialogDescription>
-            修改详细需求后将重新生成 AI 分析标准。
+            {{ t('tasks.criteria.description') }}
           </DialogDescription>
         </DialogHeader>
         <div class="grid gap-3">
-          <label class="text-sm font-medium text-gray-700">详细需求</label>
+          <label class="text-sm font-medium text-gray-700">{{ t('tasks.form.description') }}</label>
           <Textarea
             v-model="criteriaDescription"
             class="min-h-[140px]"
-            placeholder="请用自然语言详细描述你的购买需求，AI将根据此描述生成分析标准..."
+            :placeholder="t('tasks.form.descriptionPlaceholder')"
           />
         </div>
         <DialogFooter>
           <Button variant="outline" @click="isCriteriaDialogOpen = false">
-            取消
+            {{ t('common.cancel') }}
           </Button>
           <Button :disabled="isCriteriaSubmitting" @click="handleRefreshCriteria">
-            {{ isCriteriaSubmitting ? '生成中...' : '重新生成' }}
+            {{ isCriteriaSubmitting ? t('tasks.criteria.generating') : t('tasks.criteria.action') }}
           </Button>
         </DialogFooter>
       </DialogContent>
     </Dialog>
 
-    <div v-if="error" class="bg-red-100 border border-red-400 text-red-700 px-4 py-3 rounded relative mb-4" role="alert">
-      <strong class="font-bold">出错了!</strong>
+    <div v-if="error" class="app-alert-error mb-4" role="alert">
+      <strong class="font-bold">{{ t('common.error') }}</strong>
       <span class="block sm:inline">{{ error.message }}</span>
     </div>
 
@@ -329,14 +281,14 @@ watch(
     <Dialog v-model:open="isDeleteDialogOpen">
       <DialogContent class="sm:max-w-[420px]">
         <DialogHeader>
-          <DialogTitle>删除任务</DialogTitle>
+          <DialogTitle>{{ t('tasks.deleteDialog.title') }}</DialogTitle>
           <DialogDescription>
-            {{ taskToDelete ? `确定删除任务「${taskToDelete.task_name}」吗？此操作不可恢复。` : '确定删除该任务吗？此操作不可恢复。' }}
+            {{ taskToDelete ? t('tasks.deleteDialog.descriptionWithTask', { task: taskToDelete.task_name }) : t('tasks.deleteDialog.descriptionFallback') }}
           </DialogDescription>
         </DialogHeader>
         <DialogFooter>
-          <Button variant="outline" @click="isDeleteDialogOpen = false">取消</Button>
-          <Button variant="destructive" @click="handleConfirmDeleteTask">确认删除</Button>
+          <Button variant="outline" @click="isDeleteDialogOpen = false">{{ t('common.cancel') }}</Button>
+          <Button variant="destructive" @click="handleConfirmDeleteTask">{{ t('tasks.deleteDialog.confirm') }}</Button>
         </DialogFooter>
       </DialogContent>
     </Dialog>

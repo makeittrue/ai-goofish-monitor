@@ -12,6 +12,8 @@ from pydantic import Field
 from typing import Optional
 import os
 
+DEFAULT_TELEGRAM_API_BASE_URL = "https://api.telegram.org"
+
 
 def _env_field(default, env_name: str, **kwargs):
     if _USING_PYDANTIC_SETTINGS:
@@ -55,12 +57,18 @@ class AISettings(_EnvSettings):
 class NotificationSettings(_EnvSettings):
     """通知服务配置"""
     ntfy_topic_url: Optional[str] = _env_field(None, "NTFY_TOPIC_URL")
+    pushplus_token: Optional[str] = _env_field(None, "PUSHPLUS_TOKEN")
+    pushplus_topic: Optional[str] = _env_field(None, "PUSHPLUS_TOPIC")
     gotify_url: Optional[str] = _env_field(None, "GOTIFY_URL")
     gotify_token: Optional[str] = _env_field(None, "GOTIFY_TOKEN")
     bark_url: Optional[str] = _env_field(None, "BARK_URL")
     wx_bot_url: Optional[str] = _env_field(None, "WX_BOT_URL")
     telegram_bot_token: Optional[str] = _env_field(None, "TELEGRAM_BOT_TOKEN")
     telegram_chat_id: Optional[str] = _env_field(None, "TELEGRAM_CHAT_ID")
+    telegram_api_base_url: Optional[str] = _env_field(
+        DEFAULT_TELEGRAM_API_BASE_URL,
+        "TELEGRAM_API_BASE_URL",
+    )
     webhook_url: Optional[str] = _env_field(None, "WEBHOOK_URL")
     webhook_method: str = _env_field("POST", "WEBHOOK_METHOD")
     webhook_headers: Optional[str] = _env_field(None, "WEBHOOK_HEADERS")
@@ -73,6 +81,7 @@ class NotificationSettings(_EnvSettings):
         """检查是否配置了任何通知服务"""
         return any([
             self.ntfy_topic_url,
+            self.pushplus_token,
             self.wx_bot_url,
             self.gotify_url and self.gotify_token,
             self.bark_url,
@@ -95,6 +104,7 @@ class AppSettings(_EnvSettings):
     server_port: int = _env_field(8000, "SERVER_PORT")
     web_username: str = _env_field("admin", "WEB_USERNAME")
     web_password: str = _env_field("admin123", "WEB_PASSWORD")
+    task_log_retention_days: int = _env_field(7, "TASK_LOG_RETENTION_DAYS", ge=1)
 
     # 文件路径配置
     config_file: str = "config.json"

@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed } from 'vue'
+import { useI18n } from 'vue-i18n'
 import {
   Select,
   SelectContent,
@@ -14,20 +15,24 @@ import { Button } from '@/components/ui/button'
 interface FileOption {
   value: string
   label: string
+  taskName?: string
 }
 
 interface Props {
   files: string[]
   fileOptions?: FileOption[]
   selectedFile: string | null
-  recommendedOnly: boolean
-  sortBy: 'crawl_time' | 'publish_time' | 'price'
+  aiRecommendedOnly: boolean
+  keywordRecommendedOnly: boolean
+  includeHidden: boolean
+  sortBy: 'crawl_time' | 'publish_time' | 'price' | 'keyword_hit_count'
   sortOrder: 'asc' | 'desc'
   isLoading: boolean
   isReady: boolean
 }
 
 const props = defineProps<Props>()
+const { t } = useI18n()
 
 const options = computed(() => {
   if (!props.isReady) {
@@ -40,11 +45,11 @@ const options = computed(() => {
 })
 
 const selectedLabel = computed(() => {
-  if (!props.isReady) return '加载任务名称...'
-  if (options.value.length === 0) return '暂无结果，请先运行任务'
-  if (!props.selectedFile) return '请选择任务结果'
+  if (!props.isReady) return t('results.filters.loadingTaskNames')
+  if (options.value.length === 0) return t('results.filters.noResults')
+  if (!props.selectedFile) return t('results.filters.chooseResult')
   const match = options.value.find((option) => option.value === props.selectedFile)
-  return match ? match.label : '任务名称：未命名'
+  return match ? match.label : t('results.filters.taskNameLabel', { task: t('common.unnamed') })
 })
 
 const labelClass = computed(() => {
@@ -60,78 +65,148 @@ const isSelectDisabled = computed(() => !props.isReady || options.value.length =
 
 const emit = defineEmits<{
   (e: 'update:selectedFile', value: string): void
-  (e: 'update:recommendedOnly', value: boolean): void
-  (e: 'update:sortBy', value: 'crawl_time' | 'publish_time' | 'price'): void
+  (e: 'update:aiRecommendedOnly', value: boolean): void
+  (e: 'update:keywordRecommendedOnly', value: boolean): void
+  (e: 'update:includeHidden', value: boolean): void
+  (e: 'update:sortBy', value: 'crawl_time' | 'publish_time' | 'price' | 'keyword_hit_count'): void
   (e: 'update:sortOrder', value: 'asc' | 'desc'): void
   (e: 'refresh'): void
+  (e: 'export'): void
   (e: 'delete'): void
+  (e: 'manage-blacklist'): void
 }>()
+
+function handleToggleAiRecommended(value: boolean) {
+  emit('update:aiRecommendedOnly', value)
+  if (value) {
+    emit('update:keywordRecommendedOnly', false)
+  }
+}
+
+function handleToggleKeywordRecommended(value: boolean) {
+  emit('update:keywordRecommendedOnly', value)
+  if (value) {
+    emit('update:aiRecommendedOnly', false)
+  }
+}
 </script>
 
 <template>
-  <div class="flex flex-wrap gap-4 items-center mb-6 p-4 bg-gray-50 rounded-lg border">
-    <Select
-      :model-value="props.selectedFile || undefined"
-      @update:model-value="(value) => emit('update:selectedFile', value as string)"
-    >
-      <SelectTrigger class="w-[280px]" :disabled="isSelectDisabled">
-        <span :class="labelClass">
-          {{ selectedLabel }}
-        </span>
-      </SelectTrigger>
-      <SelectContent>
-        <SelectItem v-for="option in options" :key="option.value" :value="option.value">
-          {{ option.label }}
-        </SelectItem>
-      </SelectContent>
-    </Select>
+  <div class="app-surface mb-6 p-4 sm:p-5">
+    <div class="grid gap-4 lg:grid-cols-[minmax(0,2fr)_minmax(0,1fr)_minmax(0,1fr)]">
+      <div class="space-y-2">
+        <Label class="text-xs font-semibold text-slate-500">{{ t('results.title') }}</Label>
+        <Select
+          :model-value="props.selectedFile || undefined"
+          @update:model-value="(value) => emit('update:selectedFile', value as string)"
+        >
+          <SelectTrigger class="w-full" :disabled="isSelectDisabled">
+            <span :class="labelClass">
+              {{ selectedLabel }}
+            </span>
+          </SelectTrigger>
+          <SelectContent>
+            <SelectItem v-for="option in options" :key="option.value" :value="option.value">
+              {{ option.label }}
+            </SelectItem>
+          </SelectContent>
+        </Select>
+      </div>
 
-    <Select
-      :model-value="props.sortBy"
-      @update:model-value="(value) => emit('update:sortBy', value as any)"
-    >
-      <SelectTrigger class="w-[180px]">
-        <SelectValue />
-      </SelectTrigger>
-      <SelectContent>
-        <SelectItem value="crawl_time">按爬取时间</SelectItem>
-        <SelectItem value="publish_time">按发布时间</SelectItem>
-        <SelectItem value="price">按价格</SelectItem>
-      </SelectContent>
-    </Select>
+      <div class="space-y-2">
+        <Label class="text-xs font-semibold text-slate-500">{{ t('results.filters.sortByCrawlTime') }}</Label>
+        <Select
+          :model-value="props.sortBy"
+          @update:model-value="(value) => emit('update:sortBy', value as any)"
+        >
+          <SelectTrigger class="w-full">
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            <SelectItem value="crawl_time">{{ t('results.filters.sortByCrawlTime') }}</SelectItem>
+            <SelectItem value="publish_time">{{ t('results.filters.sortByPublishTime') }}</SelectItem>
+            <SelectItem value="price">{{ t('results.filters.sortByPrice') }}</SelectItem>
+            <SelectItem value="keyword_hit_count">{{ t('results.filters.sortByKeywordHits') }}</SelectItem>
+          </SelectContent>
+        </Select>
+      </div>
 
-    <Select
-      :model-value="props.sortOrder"
-      @update:model-value="(value) => emit('update:sortOrder', value as any)"
-    >
-      <SelectTrigger class="w-[120px]">
-        <SelectValue />
-      </SelectTrigger>
-      <SelectContent>
-        <SelectItem value="desc">降序</SelectItem>
-        <SelectItem value="asc">升序</SelectItem>
-      </SelectContent>
-    </Select>
-
-    <div class="flex items-center space-x-2">
-      <Checkbox
-        id="recommended-only"
-        :model-value="props.recommendedOnly"
-        @update:modelValue="(value) => emit('update:recommendedOnly', value === true)"
-      />
-      <Label for="recommended-only" class="cursor-pointer">仅看AI推荐</Label>
+      <div class="space-y-2">
+        <Label class="text-xs font-semibold text-slate-500">{{ t('results.filters.asc') }} / {{ t('results.filters.desc') }}</Label>
+        <Select
+          :model-value="props.sortOrder"
+          @update:model-value="(value) => emit('update:sortOrder', value as any)"
+        >
+          <SelectTrigger class="w-full">
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            <SelectItem value="desc">{{ t('results.filters.desc') }}</SelectItem>
+            <SelectItem value="asc">{{ t('results.filters.asc') }}</SelectItem>
+          </SelectContent>
+        </Select>
+      </div>
     </div>
 
-    <Button @click="emit('refresh')" :disabled="props.isLoading">
-      刷新
-    </Button>
+    <div class="mt-4 flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
+      <div class="flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-center">
+        <div class="flex items-center space-x-2">
+          <Checkbox
+            id="ai-recommended-only"
+            :model-value="props.aiRecommendedOnly"
+            @update:modelValue="(value) => handleToggleAiRecommended(value === true)"
+          />
+          <Label for="ai-recommended-only" class="cursor-pointer">{{ t('results.filters.aiOnly') }}</Label>
+        </div>
 
-    <Button
-      variant="destructive"
-      @click="emit('delete')"
-      :disabled="props.isLoading || !props.selectedFile"
-    >
-      删除结果
-    </Button>
+        <div class="flex items-center space-x-2">
+          <Checkbox
+            id="keyword-recommended-only"
+            :model-value="props.keywordRecommendedOnly"
+            @update:modelValue="(value) => handleToggleKeywordRecommended(value === true)"
+          />
+          <Label for="keyword-recommended-only" class="cursor-pointer">{{ t('results.filters.keywordOnly') }}</Label>
+        </div>
+
+        <div class="flex items-center space-x-2">
+          <Checkbox
+            id="include-hidden"
+            :model-value="props.includeHidden"
+            @update:modelValue="(value) => emit('update:includeHidden', value === true)"
+          />
+          <Label for="include-hidden" class="cursor-pointer">{{ t('results.filters.includeHidden') }}</Label>
+        </div>
+      </div>
+
+      <div class="flex flex-col gap-2 sm:flex-row sm:flex-wrap lg:justify-end">
+        <Button @click="emit('refresh')" :disabled="props.isLoading">
+          {{ t('common.refresh') }}
+        </Button>
+
+        <Button
+          variant="outline"
+          @click="emit('manage-blacklist')"
+          :disabled="props.isLoading || !props.selectedFile"
+        >
+          {{ t('results.filters.manageBlacklist') }}
+        </Button>
+
+        <Button
+          variant="outline"
+          @click="emit('export')"
+          :disabled="props.isLoading || !props.selectedFile"
+        >
+          {{ t('results.filters.exportCsv') }}
+        </Button>
+
+        <Button
+          variant="destructive"
+          @click="emit('delete')"
+          :disabled="props.isLoading || !props.selectedFile"
+        >
+          {{ t('results.filters.deleteResult') }}
+        </Button>
+      </div>
+    </div>
   </div>
 </template>

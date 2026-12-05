@@ -5,6 +5,8 @@ from pathlib import Path
 from dotenv import load_dotenv
 from openai import AsyncOpenAI
 
+from src.infrastructure.external.ai_client import _sanitize_no_proxy_env
+
 # --- AI & Notification Configuration ---
 # 固定从项目根目录（含 spider_v2.py、.env 的目录）加载 .env，避免子进程 cwd 不同导致读不到 USE_WEBKIT 等配置
 _project_root = Path(__file__).resolve().parent.parent
@@ -67,6 +69,8 @@ if not all([BASE_URL, MODEL_NAME]):
     client = None
 else:
     try:
+        # 旧客户端和 AIClient 必须在创建前共用同一套 NO_PROXY 清理。
+        _sanitize_no_proxy_env()
         if PROXY_URL:
             print(f"正在为AI请求使用HTTP/S代理: {PROXY_URL}")
             # httpx 会自动从环境变量中读取代理设置
@@ -97,8 +101,15 @@ def get_ai_request_params(**kwargs):
     if ENABLE_THINKING:
         kwargs["extra_body"] = {"enable_thinking": False}
     
-    # 如果禁用response_format，则移除该参数
-    if not ENABLE_RESPONSE_FORMAT and "response_format" in kwargs:
-        del kwargs["response_format"]
+    # 如果禁用结构化输出，则移除 text.format 配置
+    if not ENABLE_RESPONSE_FORMAT and "text" in kwargs:
+        text_config = kwargs.get("text")
+        if isinstance(text_config, dict):
+            text_config = dict(text_config)
+            text_config.pop("format", None)
+            if text_config:
+                kwargs["text"] = text_config
+            else:
+                del kwargs["text"]
     
     return kwargs

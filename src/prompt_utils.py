@@ -1,7 +1,8 @@
-import asyncio
 import json
 import os
+import re
 import sys
+from typing import Awaitable, Callable, Optional
 
 import aiofiles
 
@@ -33,59 +34,111 @@ META_PROMPT_TEMPLATE = """
 4.  思考并生成针对新商品类型的“一票否决硬性原则”和“危险信号清单”。
 """
 
+ProgressCallback = Callable[[str, str], Awaitable[None]]
+# 参考标准大约一千多 token。思考模型还会先输出推理，800 会把正文截掉。
+CRITERIA_MAX_OUTPUT_TOKENS = 8192
+_THINK_BLOCK_RE = re.compile(
+    r"<(?:think|thinking)>.*?</(?:think|thinking)>",
+    re.IGNORECASE | re.DOTALL,
+)
+_UNCLOSED_THINK_RE = re.compile(r"<(?:think|thinking)>", re.IGNORECASE)
 
-async def generate_criteria(user_description: str, reference_file_path: str) -> str:
+
+async def _report_progress(
+    progress_callback: Optional[ProgressCallback],
+    step_key: str,
+    message: str,
+) -> None:
+    if progress_callback:
+        await progress_callback(step_key, message)
+
+
+def _read_reference_text(reference_file_path: str) -> str:
+    try:
+        with open(reference_file_path, "r", encoding="utf-8") as file:
+            return file.read()
+    except FileNotFoundError:
+        raise FileNotFoundError(f"参考文件未找到: {reference_file_path}")
+    except IOError as exc:
+        raise IOError(f"读取参考文件失败: {exc}")
+
+
+def _strip_reasoning_blocks(text: str) -> str:
+    stripped = _THINK_BLOCK_RE.sub("", text).strip()
+    if _UNCLOSED_THINK_RE.search(stripped):
+        raise RuntimeError(
+            "生成分析标准时，模型的思考过程占满了输出长度，正文被截断。"
+            "请换一个不输出长思考过程的模型，或提高模型服务允许的输出长度。"
+        )
+    if not stripped:
+        raise RuntimeError("AI 没有生成分析标准正文。")
+    return stripped
+
+
+async def _request_generated_text(ai_client: AIClient, prompt: str) -> str:
+    print("正在调用AI生成新的分析标准，请稍候...")
+    try:
+        generated_text = await ai_client._call_ai(
+            [{"role": "user", "content": prompt}],
+            temperature=0.5,
+            max_output_tokens=CRITERIA_MAX_OUTPUT_TOKENS,
+            enable_json_output=False,
+        )
+    except Exception as exc:
+        print(f"调用 OpenAI API 时出错: {exc}")
+        raise
+
+    generated_text = _strip_reasoning_blocks(generated_text)
+    print("AI已成功生成内容。")
+    return generated_text
+
+
+async def _close_ai_client(
+    ai_client: AIClient,
+    active_error: BaseException | None,
+) -> None:
+    try:
+        await ai_client.close()
+    except Exception as close_error:
+        print(f"关闭 AI 客户端时出错: {close_error}")
+        if active_error is None:
+            raise
+
+
+async def generate_criteria(
+    user_description: str,
+    reference_file_path: str,
+    progress_callback: Optional[ProgressCallback] = None,
+) -> str:
     """
     Generates a new criteria file content using AI.
     """
     ai_client = AIClient()
-    if not ai_client.is_available():
-        ai_client.refresh()
-    if not ai_client.is_available():
-        raise RuntimeError("AI客户端未初始化，无法生成分析标准。请检查.env配置。")
-
-    print(f"正在读取参考文件: {reference_file_path}")
+    active_error: BaseException | None = None
     try:
-        with open(reference_file_path, 'r', encoding='utf-8') as f:
-            reference_text = f.read()
-    except FileNotFoundError:
-        raise FileNotFoundError(f"参考文件未找到: {reference_file_path}")
-    except IOError as e:
-        raise IOError(f"读取参考文件失败: {e}")
+        if not ai_client.is_available():
+            ai_client.refresh()
+        if not ai_client.is_available():
+            raise RuntimeError("AI客户端未初始化，无法生成分析标准。请检查.env配置。")
 
-    print("正在构建发送给AI的指令...")
-    prompt = META_PROMPT_TEMPLATE.format(
-        reference_text=reference_text,
-        user_description=user_description
-    )
+        await _report_progress(progress_callback, "reference", "正在读取参考文件。")
+        print(f"正在读取参考文件: {reference_file_path}")
+        reference_text = _read_reference_text(reference_file_path)
 
-    print("正在调用AI生成新的分析标准，请稍候...")
-    try:
-        request_params = {
-            "model": ai_client.settings.model_name,
-            "messages": [{"role": "user", "content": prompt}],
-            "temperature": 0.5,
-        }
-        if ai_client.settings.enable_thinking:
-            request_params["extra_body"] = {"enable_thinking": False}
+        await _report_progress(progress_callback, "prompt", "正在构建发送给 AI 的指令。")
+        print("正在构建发送给AI的指令...")
+        prompt = META_PROMPT_TEMPLATE.format(
+            reference_text=reference_text,
+            user_description=user_description,
+        )
 
-        response = await ai_client.client.chat.completions.create(**request_params)
-        # 兼容不同API响应格式，检查response是否为字符串
-        if hasattr(response, 'choices'):
-            generated_text = response.choices[0].message.content
-        else:
-            # 如果response是字符串，则直接使用
-            generated_text = response
-        print("AI已成功生成内容。")
-        
-        # 处理content可能为None或空字符串的情况
-        if generated_text is None or generated_text.strip() == "":
-            raise RuntimeError("AI返回的内容为空，请检查模型配置或重试。")
-        
-        return generated_text.strip()
-    except Exception as e:
-        print(f"调用 OpenAI API 时出错: {e}")
-        raise e
+        await _report_progress(progress_callback, "llm", "正在调用 AI 生成分析标准。")
+        return await _request_generated_text(ai_client, prompt)
+    except Exception as exc:
+        active_error = exc
+        raise
+    finally:
+        await _close_ai_client(ai_client, active_error)
 
 
 async def update_config_with_new_task(new_task: dict, config_file: str = "config.json"):

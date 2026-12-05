@@ -1,30 +1,51 @@
 import { ref, reactive, watch, onMounted, computed } from 'vue'
-import type { ResultItem } from '@/types/result.d.ts'
+import { useRoute } from 'vue-router'
+import { useI18n } from 'vue-i18n'
+import type { ResultInsights, ResultItem } from '@/types/result.d.ts'
 import * as resultsApi from '@/api/results'
 import type { GetResultContentParams } from '@/api/results'
 import { useWebSocket } from '@/composables/useWebSocket'
 import * as tasksApi from '@/api/tasks'
 
 export function useResults() {
+  const { t } = useI18n()
+  const route = useRoute()
   // State
   const files = ref<string[]>([])
   const selectedFile = ref<string | null>(null)
   const results = ref<ResultItem[]>([])
+  const insights = ref<ResultInsights | null>(null)
   const totalItems = ref(0)
   const page = ref(1)
   const limit = ref(100)
+  const blacklistKeywords = ref<string[]>([])
   const taskNameByKeyword = ref<Record<string, string>>({})
   const isFileOptionsReady = ref(false)
   const hasFetchedFiles = ref(false)
   const hasFetchedTasks = ref(false)
+  const isSavingBlacklist = ref(false)
   const readyDelayMs = 200
   let readyTimer: ReturnType<typeof setTimeout> | null = null
   
-  const filters = reactive<Required<Omit<GetResultContentParams, 'page' | 'limit'>>>({
-    recommended_only: false,
-    sort_by: 'crawl_time',
-    sort_order: 'desc',
-  })
+  const STORAGE_KEY_FILTERS = 'resultFilters'
+
+  function loadPersistedFilters(): Required<Omit<GetResultContentParams, 'page' | 'limit'>> {
+    const defaults: Required<Omit<GetResultContentParams, 'page' | 'limit'>> = {
+      recommended_only: false,
+      ai_recommended_only: false,
+      keyword_recommended_only: false,
+      include_hidden: false,
+      sort_by: 'crawl_time',
+      sort_order: 'desc',
+    }
+    try {
+      const saved = localStorage.getItem(STORAGE_KEY_FILTERS)
+      if (saved) return { ...defaults, ...JSON.parse(saved) }
+    } catch { /* ignore */ }
+    return defaults
+  }
+
+  const filters = reactive<Required<Omit<GetResultContentParams, 'page' | 'limit'>>>(loadPersistedFilters())
 
   const isLoading = ref(false)
   const error = ref<Error | null>(null)
@@ -90,6 +111,35 @@ export function useResults() {
     }
   }
 
+  async function fetchInsights() {
+    if (!selectedFile.value) {
+      insights.value = null
+      return
+    }
+
+    try {
+      insights.value = await resultsApi.getResultInsights(selectedFile.value)
+    } catch (e) {
+      if (e instanceof Error) error.value = e
+      insights.value = null
+    }
+  }
+
+  async function fetchBlacklistRules() {
+    if (!selectedFile.value) {
+      blacklistKeywords.value = []
+      return
+    }
+
+    try {
+      const data = await resultsApi.getResultBlacklistRules(selectedFile.value)
+      blacklistKeywords.value = data.keywords || []
+    } catch (e) {
+      if (e instanceof Error) error.value = e
+      blacklistKeywords.value = []
+    }
+  }
+
   async function fetchTaskNameMap() {
     try {
       const tasks = await tasksApi.getAllTasks()
@@ -125,6 +175,7 @@ export function useResults() {
     // If it changed (e.g. from null to new file), the watcher will handle it.
     if (selectedFile.value && selectedFile.value === oldFile) {
       fetchResults()
+      fetchInsights()
     }
   })
 
@@ -137,7 +188,14 @@ export function useResults() {
     await fetchFiles()
     if (selectedFile.value && selectedFile.value === current) {
       await fetchResults()
+      await fetchInsights()
+      await fetchBlacklistRules()
     }
+  }
+
+  function exportSelectedResults() {
+    if (!selectedFile.value) return
+    resultsApi.downloadResultExport(selectedFile.value, { ...filters })
   }
 
   async function deleteSelectedFile(filename?: string) {
@@ -162,11 +220,58 @@ export function useResults() {
     }
   }
 
+  async function toggleItemBlock(item: ResultItem) {
+    if (!selectedFile.value) return
+    const itemId = item.商品信息?.商品ID
+    if (!itemId) return
+    const newStatus = item._status === 'hidden' ? 'active' : 'hidden'
+    try {
+      await resultsApi.updateItemStatus(selectedFile.value, itemId, newStatus)
+      await fetchResults()
+    } catch (e) {
+      if (e instanceof Error) error.value = e
+    }
+  }
+
+  async function saveBlacklistRules(keywords: string[]) {
+    if (!selectedFile.value) return
+    isSavingBlacklist.value = true
+    error.value = null
+    try {
+      const data = await resultsApi.updateResultBlacklistRules(selectedFile.value, keywords)
+      blacklistKeywords.value = data.keywords || []
+      await fetchResults()
+      await fetchInsights()
+    } catch (e) {
+      if (e instanceof Error) error.value = e
+      throw e
+    } finally {
+      isSavingBlacklist.value = false
+    }
+  }
+
   // Watchers
+  watch(filters, (val) => {
+    localStorage.setItem(STORAGE_KEY_FILTERS, JSON.stringify(val))
+  }, { deep: true })
   watch([selectedFile, filters], fetchResults, { deep: true })
+  watch(selectedFile, () => {
+    fetchInsights()
+    fetchBlacklistRules()
+  })
   watch(selectedFile, (value) => {
     if (value) localStorage.setItem('lastSelectedResultFile', value)
   })
+  watch(
+    [() => route.query.file, files],
+    ([routeFile, currentFiles]) => {
+      if (typeof routeFile !== 'string') return
+      if (currentFiles.includes(routeFile)) {
+        selectedFile.value = routeFile
+      }
+    },
+    { immediate: true }
+  )
 
   const fileOptions = computed(() =>
     files.value.map((file) => {
@@ -174,7 +279,10 @@ export function useResults() {
       const taskName = taskNameByKeyword.value[keyword]
       return {
         value: file,
-        label: `任务名称：${taskName || '未命名'}`,
+        taskName: taskName || t('common.unnamed'),
+        label: t('results.filters.taskNameLabel', {
+          task: taskName || t('common.unnamed'),
+        }),
       }
     })
   )
@@ -189,13 +297,19 @@ export function useResults() {
     files,
     selectedFile,
     results,
+    insights,
     totalItems,
     filters,
     isLoading,
     error,
     fetchFiles, // Expose to allow manual refresh
     refreshResults,
+    exportSelectedResults,
     deleteSelectedFile,
+    toggleItemBlock,
+    blacklistKeywords,
+    isSavingBlacklist,
+    saveBlacklistRules,
     fileOptions,
     isFileOptionsReady,
   }
